@@ -94,7 +94,7 @@ class CertbotIncludeWwwTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, \
              patch.object(ssl_router, "LETSENCRYPT_LIVE_DIR", Path(tmp)), \
              patch.object(ssl_router, "letsencrypt_certificate_exists", return_value=True), \
-             patch.object(ssl_router, "certificate_expiry", return_value="2026-12-31T00:00:00+00:00"), \
+             patch.object(ssl_router, "certificate_expiry", return_value="2099-12-31T00:00:00+00:00"), \
              patch.object(ssl_router, "certificate_names", return_value=["other-site.test"]):
             cert_dir = Path(tmp) / "need4you.xyz"
             cert_dir.mkdir()
@@ -108,7 +108,7 @@ class CertbotIncludeWwwTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, \
              patch.object(ssl_router, "LETSENCRYPT_LIVE_DIR", Path(tmp)), \
              patch.object(ssl_router, "letsencrypt_certificate_exists", return_value=True), \
-             patch.object(ssl_router, "certificate_expiry", return_value="2026-12-31T00:00:00+00:00"), \
+             patch.object(ssl_router, "certificate_expiry", return_value="2099-12-31T00:00:00+00:00"), \
              patch.object(ssl_router, "certificate_names", return_value=["need4you.xyz"]):
             cert_dir = Path(tmp) / "need4you.xyz-0001"
             cert_dir.mkdir()
@@ -117,3 +117,13 @@ class CertbotIncludeWwwTests(unittest.TestCase):
 
         self.assertTrue(result["exists"])
         self.assertEqual(result["domain"], "need4you.xyz-0001")
+
+    def test_reusable_certificate_rejects_expired_or_unknown_expiry(self) -> None:
+        for expiry in ["2020-01-01T00:00:00+00:00", None, "invalid", "2099-01-01T00:00:00"]:
+            with self.subTest(expiry=expiry), TemporaryDirectory() as tmp, \
+                 patch.object(ssl_router, "LETSENCRYPT_LIVE_DIR", Path(tmp)), \
+                 patch.object(ssl_router, "letsencrypt_certificate_exists", return_value=True), \
+                 patch.object(ssl_router, "certificate_expiry", return_value=expiry), \
+                 patch.object(ssl_router, "certificate_names", return_value=["need4you.xyz"]):
+                (Path(tmp) / "need4you.xyz").mkdir()
+                self.assertFalse(ssl_router.certificate_reusable("need4you.xyz")["exists"])

@@ -213,7 +213,7 @@ def format_dotenv_line(key: str, value: str) -> str:
 
 def write_env_file(path: Path, env: dict[str, str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    lines = [format_dotenv_line(key, env[key]) for key in sorted(env)]
+    lines = [format_dotenv_line(key, env[key]) for key in sorted(env) if key != "PANEL_DEPLOY_RELEASE_ID"]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

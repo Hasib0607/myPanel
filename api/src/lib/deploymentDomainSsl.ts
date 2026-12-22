@@ -512,7 +512,13 @@ export async function waitForQueueJob(job: Job, timeoutMs = 180_000) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     const state = await job.getState();
-    if (state === "completed") return job.returnvalue;
+    if (state === "completed") {
+      const result = job.returnvalue as { skipped?: boolean; pendingDns?: boolean; reason?: string; message?: string } | null;
+      if (result?.skipped || result?.pendingDns) {
+        throw new Error(`SSL request deferred: ${result.reason ?? result.message ?? "DNS or certificate validation is pending"}`);
+      }
+      return job.returnvalue;
+    }
     if (state === "failed") throw new Error(job.failedReason ?? "SSL job failed");
     await new Promise((resolve) => setTimeout(resolve, 2000));
   }

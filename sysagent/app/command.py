@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Sequence
 
+from app import release_cancellation
 from app.config import settings
 from app.platform import PackageInstallPlan
 
@@ -150,8 +151,9 @@ def run_command(command: Sequence[str], cwd: str | None = None, env: dict[str, s
         # start_new_session=True isolates the child process in its own process group
         # so that SIGTERM sent to sysagent (e.g. by systemd during a panel update)
         # does not propagate to a running build/install subprocess.
-        process = subprocess.Popen(
-            effective_command,
+        release_id = command_env.pop(release_cancellation.TAG, None)
+        process = release_cancellation.spawn(
+            effective_command, release_id,
             cwd=cwd,
             env=command_env,
             stdout=subprocess.PIPE,
@@ -159,6 +161,8 @@ def run_command(command: Sequence[str], cwd: str | None = None, env: dict[str, s
             text=True,
             start_new_session=True,
         )
+        if process is None:
+            return {"dryRun": False, "returncode": 130, "stdout": "", "stderr": "Release cancelled"}
         try:
             stdout, stderr = process.communicate(timeout=effective_timeout)
         except subprocess.TimeoutExpired:
@@ -178,6 +182,8 @@ def run_command(command: Sequence[str], cwd: str | None = None, env: dict[str, s
                 "returncode": 124,
                 **({"resourceIsolation": isolation, "resourceLimits": resource_limits} if isolation else {}),
             }
+        finally:
+            release_cancellation.unregister(release_id, process)
     except FileNotFoundError as error:
         return {
             "dryRun": False,

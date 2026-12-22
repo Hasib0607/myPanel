@@ -267,6 +267,12 @@ def reusable_certificate_candidates(requested: str) -> list[dict]:
             continue
         cert_name = item.name
         expiry = certificate_expiry(cert_name)
+        try:
+            expires_at = datetime.fromisoformat(expiry) if expiry else None
+            if expires_at is None or expires_at.tzinfo is None or expires_at <= datetime.now(timezone.utc):
+                continue
+        except ValueError:
+            continue
         exists = letsencrypt_certificate_exists(cert_name, require_name_match=False)
         if not exists:
             continue

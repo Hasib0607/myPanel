@@ -350,6 +350,11 @@ export const deploymentWebhookRoutes: FastifyPluginAsync = async (app) => {
         continue;
       }
 
+      const pushSha = payload.after ?? payload.head_commit?.id;
+      if (pushSha && await prisma.deploymentRelease.findFirst({ where: { deploymentId: deployment.id, commitSha: pushSha, status: "CANCELLED" } })) {
+        results.push({ deployment: deployment.slug, queued: false, ignored: true, reason: "Commit cancelled by user" });
+        continue;
+      }
       const release = await prisma.deploymentRelease.create({
         data: {
           deploymentId: deployment.id,

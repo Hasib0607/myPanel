@@ -393,7 +393,7 @@ export function DeploymentsClient({
     if (selected?.slug) {
       await queryClient.invalidateQueries({ queryKey: ["deployment", selected.slug] });
       await queryClient.invalidateQueries({ queryKey: ["deployment-env", selected.slug] });
-      await queryClient.invalidateQueries({ queryKey: ["deployment-releases", selected.slug] });
+      await queryClient.invalidateQueries({ queryKey: ["deployment-releases", apiBase, selected.slug] });
     }
   };
 
@@ -533,6 +533,15 @@ export function DeploymentsClient({
       await invalidateDeployments();
     },
     onError: (error) => setNotice(error instanceof Error ? error.message : "Could not update auto deploy")
+  });
+
+  const cancelRelease = useMutation({
+    mutationFn: ({ deployment, releaseId }: { deployment: Deployment; releaseId: string }) => apiPost(`${apiBase}/${deployment.slug}/releases/${releaseId}/cancel`, {}),
+    onSuccess: async () => {
+      setNotice("Cancellation requested. The existing website stays running.");
+      await invalidateDeployments();
+    },
+    onError: (error) => setNotice(error instanceof Error ? error.message : "Could not cancel release; please retry")
   });
 
   const rollbackRelease = useMutation({
@@ -864,7 +873,7 @@ export function DeploymentsClient({
               <div className="min-h-0 flex-1 overflow-auto p-4 sm:p-5">
                 {activeTab === "overview" ? <OverviewPanel apiBase={apiBase} deployment={selected} /> : null}
                 {activeTab === "domains" ? <DomainsPanel deployment={selected} domains={domainOptions(domains.data?.items ?? [])} domainsToAdd={domainsToAdd} setDomainsToAdd={setDomainsToAdd} addDomain={() => addDomain.mutate()} addingDomain={addDomain.isPending} setPrimary={(binding) => setPrimaryDomain.mutate(binding)} removeDomain={(binding) => removeDomain.mutate(binding)} /> : null}
-                {activeTab === "history" ? <HistoryPanel deployment={selected} releases={releases.data ?? selected.releases ?? []} loading={releases.isLoading} onRefresh={() => releases.refetch()} onJump={(release) => rollbackRelease.mutate({ deployment: selected, releaseId: release.id })} jumping={rollbackRelease.isPending} /> : null}
+                {activeTab === "history" ? <HistoryPanel deployment={selected} releases={releases.data ?? selected.releases ?? []} loading={releases.isLoading} onRefresh={() => releases.refetch()} onJump={(release) => rollbackRelease.mutate({ deployment: selected, releaseId: release.id })} jumping={rollbackRelease.isPending} onCancel={(release) => cancelRelease.mutate({ deployment: selected, releaseId: release.id })} cancellingReleaseId={cancelRelease.isPending ? cancelRelease.variables?.releaseId : undefined} /> : null}
                 {activeTab === "env" ? <EnvPanel deployment={selected} envKey={envKey} envValue={envValue} envSecret={envSecret} bulkEnvText={bulkEnvText} bulkEnvSecret={bulkEnvSecret} revealedValues={revealedEnvValues} revealingKey={revealEnv.variables} savingLineKey={saveEnvLine.variables?.item.key} setEnvKey={setEnvKey} setEnvValue={setEnvValue} setEnvSecret={setEnvSecret} setBulkEnvText={setBulkEnvText} setBulkEnvSecret={setBulkEnvSecret} saveEnv={(onSuccess) => saveEnv.mutate(undefined, { onSuccess })} saveBulkEnv={(onSuccess) => saveBulkEnv.mutate(undefined, { onSuccess })} saveRawEnv={(text, onSuccess) => saveBulkEnv.mutate(text, { onSuccess })} savingEnv={saveEnv.isPending} savingBulkEnv={saveBulkEnv.isPending} revealEnv={(key) => revealEnv.mutate(key)} hideEnv={hideEnv} saveEnvLine={(item, value) => saveEnvLine.mutate({ item, value })} removeEnv={(key) => removeEnv.mutate(key)} removeBulkEnv={(keys) => removeBulkEnv.mutate(keys)} removingBulkEnv={removeBulkEnv.isPending} clearDatabaseEnvOverrides={() => clearDatabaseEnvOverrides.mutate()} clearingDatabaseEnvOverrides={clearDatabaseEnvOverrides.isPending} /> : null}
                 {activeTab === "files" ? <DeploymentFileManagerPanel accountRoot={accountRoot} apiBase={apiBase} deployment={selected} /> : null}
                 {activeTab === "settings" ? <SettingsPanel apiBase={apiBase} deployment={selected} deleteText={deleteText} setDeleteText={setDeleteText} onEdit={openEdit} onDelete={() => deleteProject.mutate()} deleting={deleteProject.isPending} /> : null}
@@ -1371,18 +1380,51 @@ function DomainMultiSelect({ options, selectedIds, onChange }: { options: Domain
   );
 }
 
-function HistoryPanel({ deployment, releases, loading, jumping, onRefresh, onJump }: { deployment: Deployment; releases: DeploymentRelease[]; loading?: boolean; jumping?: boolean; onRefresh: () => void; onJump: (release: DeploymentRelease) => void }) {
+function HistoryPanel({ deployment, releases, loading, jumping, onRefresh, onJump, onCancel, cancellingReleaseId }: { deployment: Deployment; releases: DeploymentRelease[]; loading?: boolean; jumping?: boolean; onRefresh: () => void; onJump: (release: DeploymentRelease) => void; onCancel: (release: DeploymentRelease) => void; cancellingReleaseId?: string }) {
+  const cancelButton = (release: DeploymentRelease) => (
+    <button type="button" aria-label={cancellingReleaseId === release.id ? "Cancelling release" : "Cancel release"}
+      title={["QUEUED", "RUNNING"].includes(release.status) ? "Stop this release; keep the existing website running" : "Only queued or running releases can be cancelled"}
+      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md border border-red-200 text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-30"
+      disabled={!!cancellingReleaseId || !["QUEUED", "RUNNING"].includes(release.status)} onClick={() => onCancel(release)}>
+      <X size={18} className={cancellingReleaseId === release.id ? "animate-pulse" : undefined} />
+    </button>
+  );
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between rounded-md border border-panel-line bg-slate-50 p-4">
-        <div>
+    <div className="min-w-0 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-panel-line bg-slate-50 p-4">
+        <div className="min-w-0 flex-1 basis-48">
           <div className="flex items-center gap-2 text-sm font-semibold"><History size={16} />Deploy History</div>
-          <div className="mt-1 text-xs text-panel-muted">Project wise releases for {deployment.name}. Jump queues rollback to the selected older deploy.</div>
+          <div className="mt-1 break-words text-xs text-panel-muted">Project wise releases for {deployment.name}. Jump queues rollback to the selected older deploy.</div>
         </div>
         <button className="h-9 rounded-md border border-panel-line bg-white px-3 text-sm font-semibold hover:bg-slate-50" onClick={onRefresh} type="button">Refresh</button>
       </div>
-      <div className="overflow-hidden rounded-md border border-panel-line">
-        <table className="w-full text-sm">
+      <div className="min-w-0 overflow-hidden rounded-md border border-panel-line">
+        <div className="divide-y divide-panel-line md:hidden">
+          {releases.map((release) => (
+            <article className="min-w-0 space-y-4 p-4" key={release.id}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {statusBadge(release.status)}
+                <span className="font-mono text-xs text-panel-muted">{release.id.slice(-8)}</span>
+              </div>
+              <dl className="grid min-w-0 grid-cols-2 gap-x-4 gap-y-3 text-xs">
+                {release.commitAuthor ? <div className="col-span-2 min-w-0"><dt className="text-panel-muted">Author</dt><dd className="mt-1 break-words">{release.commitAuthor}</dd></div> : null}
+                <div className="col-span-2 min-w-0">
+                  <dt className="text-panel-muted">Commit</dt>
+                  <dd className="mt-1 space-y-1">
+                    <div className="break-all font-mono font-semibold">{release.commitSha || "-"}</div>
+                    {release.commitMessage ? <div className="whitespace-pre-wrap break-words text-panel-muted">{release.commitMessage}</div> : null}
+                  </dd>
+                </div>
+                <div className="min-w-0"><dt className="text-panel-muted">Started</dt><dd className="mt-1 break-words">{formatDate(release.startedAt ?? release.createdAt)}</dd></div>
+                <div className="min-w-0"><dt className="text-panel-muted">Finished</dt><dd className="mt-1 break-words">{formatDate(release.finishedAt)}</dd></div>
+                <div className="min-w-0"><dt className="text-panel-muted">Duration</dt><dd className="mt-1">{release.durationMs != null ? `${Math.round(release.durationMs / 1000)}s` : "-"}</dd></div>
+              </dl>
+              <div className="flex items-center gap-2"><button className="h-11 w-full rounded-md border border-panel-line px-3 text-xs font-semibold hover:bg-slate-50 disabled:opacity-50" disabled={jumping || release.status !== "SUCCEEDED"} onClick={() => onJump(release)} type="button">Jump</button>{cancelButton(release)}</div>
+            </article>
+          ))}
+        </div>
+        <div className="hidden overflow-x-auto md:block">
+        <table className="w-full min-w-[900px] text-sm">
           <thead className="bg-slate-50 text-left text-xs text-panel-muted">
             <tr>
               <th className="px-4 py-3">Release</th>
@@ -1408,16 +1450,18 @@ function HistoryPanel({ deployment, releases, loading, jumping, onRefresh, onJum
                 <td className="px-4 py-3 text-xs text-panel-muted">{formatDate(release.finishedAt)}</td>
                 <td className="px-4 py-3 text-xs text-panel-muted">{release.durationMs ? `${Math.round(release.durationMs / 1000)}s` : "-"}</td>
                 <td className="px-4 py-3">
-                  <div className="flex justify-end">
+                  <div className="flex items-center justify-end gap-2">
                     <button className="h-8 rounded-md border border-panel-line px-3 text-xs font-semibold hover:bg-slate-50 disabled:opacity-50" disabled={jumping || release.status !== "SUCCEEDED"} onClick={() => onJump(release)} type="button">
                       Jump
                     </button>
+                    {cancelButton(release)}
                   </div>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
+        </div>
         {loading ? <div className="p-8 text-center text-sm text-panel-muted">Loading history...</div> : null}
         {!loading && releases.length === 0 ? <div className="p-8 text-center text-sm text-panel-muted">No deploy history yet.</div> : null}
       </div>

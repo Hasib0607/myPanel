@@ -107,6 +107,8 @@ async function addPollLog(deploymentId: string, message: string, metadata: Prism
 }
 
 async function shouldQueueRemoteHead(deployment: PollableDeployment, remoteSha: string) {
+  const cancelled = await prisma.deploymentRelease.findFirst({ where: { deploymentId: deployment.id, commitSha: remoteSha, status: "CANCELLED" } });
+  if (cancelled) return { queue: false, reason: "remote head was cancelled by user" };
   const recentReleases = await prisma.deploymentRelease.findMany({
     where: { deploymentId: deployment.id },
     orderBy: { createdAt: "desc" },

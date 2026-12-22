@@ -6,7 +6,10 @@ import base64
 import time
 import shutil
 import os
+import signal
 import subprocess
+import fcntl
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -78,7 +81,18 @@ from app.supervisor_utils import (
 router = APIRouter()
 
 
+class CancelReleaseRequest(BaseModel):
+    releaseId: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+
+
+@router.post("/cancel-release")
+def cancel_release(body: CancelReleaseRequest) -> dict:
+    from app.release_cancellation import cancel
+    return cancel(body.releaseId)
+
+
 class GitSyncRequest(BaseModel):
+    releaseId: str | None = None
     rootPath: str
     gitUrl: str | None = None
     branch: str = "main"
@@ -458,6 +472,9 @@ def git_base_env() -> dict[str, str]:
         "HOME": home,
         "XDG_CONFIG_HOME": os.environ.get("XDG_CONFIG_HOME") or f"{home}/.config",
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_HTTP_LOW_SPEED_LIMIT": "1",
+        "GIT_HTTP_LOW_SPEED_TIME": "30",
+        "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o ConnectionAttempts=1 -o ServerAliveInterval=15 -o ServerAliveCountMax=2",
     }
 
 
@@ -1739,6 +1756,129 @@ def matching_legacy_pm2_process(processes: list[dict], name: str, port: int, roo
     return None
 
 
+def _panel_pm2_home() -> str:
+    panel_home = Path("/tmp/vps-panel-home/.pm2")
+    if panel_home.exists():
+        return str(panel_home)
+    return str(Path(os.environ.get("HOME") or "/tmp/vps-panel-home") / ".pm2")
+
+
+def _official_pm2_pid(pm2_home: str) -> int | None:
+    try:
+        return int((Path(pm2_home) / "pm2.pid").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _stale_pm2_god_pids(pm2_home: str) -> list[int]:
+    """Return God Daemon PIDs for the same PM2_HOME that are not the official pm2.pid owner.
+
+    Duplicate daemons keep owning old app children and race the panel PM2 on the
+    same listen port (EADDRINUSE) after `pm2 delete` + start.
+    """
+    official = _official_pm2_pid(pm2_home)
+    stale: list[int] = []
+    marker = f"God Daemon ({pm2_home})"
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            cmdline = " ".join(proc.info.get("cmdline") or [])
+        except (psutil.Error, TypeError):
+            continue
+        if "PM2" not in cmdline or marker not in cmdline:
+            continue
+        pid = int(proc.info["pid"])
+        if official is not None and pid == official:
+            continue
+        stale.append(pid)
+    return stale
+
+
+def _pids_listening_on_port(port: int) -> list[int]:
+    pids: set[int] = set()
+    try:
+        for conn in psutil.net_connections(kind="inet"):
+            if conn.status != psutil.CONN_LISTEN:
+                continue
+            if conn.laddr and conn.laddr.port == port and conn.pid:
+                pids.add(int(conn.pid))
+    except (psutil.AccessDenied, OSError):
+        return []
+    return sorted(pids)
+
+
+def _signal_pids(pids: list[int], sig: signal.Signals) -> list[int]:
+    signaled: list[int] = []
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+            signaled.append(pid)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            continue
+    return signaled
+
+
+def _free_listen_port(port: int) -> dict:
+    """Kill only processes listening on `port`. Never SIGSTOP PM2 God Daemons.
+
+    SIGSTOP left duplicate daemons frozen when `pm2 start` hung, which took
+    every panel app offline until a manual SIGCONT. Port-scoped TERM/KILL is enough
+    to clear EADDRINUSE without freezing the rest of the host.
+    """
+    first = _signal_pids(_pids_listening_on_port(port), signal.SIGTERM)
+    if first:
+        time.sleep(0.8)
+    second = _signal_pids(_pids_listening_on_port(port), signal.SIGKILL)
+    # fuser catches listeners psutil sometimes misses (different net namespaces).
+    fuser = run_command(["fuser", "-k", f"{port}/tcp"], allow_live=DEPLOYMENT_COMMANDS_LIVE)
+    if first or second or fuser.get("returncode") == 0:
+        time.sleep(0.7)
+    return {"term": first, "kill": second, "fuser": fuser, "remaining": _pids_listening_on_port(port)}
+
+
+def _reap_empty_stale_pm2_gods(pm2_home: str) -> list[int]:
+    """TERM orphan God Daemons that share PM2_HOME but own no children.
+
+    Safe cleanup only: daemons still parenting app processes are left alone so a
+    deploy never freezes unrelated sites. Their port listeners are cleared via
+    `_free_listen_port` instead.
+    """
+    reaped: list[int] = []
+    for pid in _stale_pm2_god_pids(pm2_home):
+        try:
+            proc = psutil.Process(pid)
+            if proc.children(recursive=False):
+                continue
+            os.kill(pid, signal.SIGTERM)
+            reaped.append(pid)
+        except (psutil.Error, ProcessLookupError, PermissionError):
+            continue
+    if reaped:
+        time.sleep(0.4)
+        # Empty orphans that ignore TERM still race the shared rpc.sock.
+        for pid in list(reaped):
+            try:
+                if psutil.pid_exists(pid) and not psutil.Process(pid).children(recursive=False):
+                    os.kill(pid, signal.SIGKILL)
+            except (psutil.Error, ProcessLookupError, PermissionError):
+                continue
+    return reaped
+
+
+@contextmanager
+def _panel_pm2_lock():
+    """Serialize panel PM2 CLI so concurrent starts cannot spawn duplicate God Daemons."""
+    lock_path = Path(_panel_pm2_home()) / "panel-pm2.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def pm2_start(body: ProcessRequest, start_command: list[str]) -> dict:
     cwd = deployment_cwd(body.rootPath)
     try:
@@ -1772,70 +1912,96 @@ def pm2_start(body: ProcessRequest, start_command: list[str]) -> dict:
             return legacy_stop
 
     reset_runtime_logs(log_dir)
-    delete = guarded_command(body.rootPath, ["pm2", "delete", body.name], cwd=cwd)
-    if "not found" in (delete.get("stderr") or "").lower() or "not found" in (delete.get("stdout") or "").lower():
-        delete["returncode"] = 0
 
-    command = [
-        "pm2",
-        "start",
-        start_command[0],
-        "--name",
-        body.name,
-        "--cwd",
-        cwd,
-        "--update-env",
-        "--output",
-        str(log_dir / "running-out.log"),
-        "--error",
-        str(log_dir / "running-error.log"),
-        "--merge-logs",
-        "--max-memory-restart",
-        f"{(effective_resource_limits(body.resourceLimits) or {}).get('memoryMaxMb', settings.deployment_memory_max_mb)}M",
-        # 3 s between crash-restarts so port is released before PM2 retries, preventing
-        # a tight loop that exhausts the restart counter and leaves the app permanently down.
-        "--restart-delay",
-        str(body.restartDelayMs or 3000),
-        "--",
-        *start_command[1:],
-    ]
-    # Runtime PORT must stay panel-owned so Nginx points at the process that actually starts.
-    process_env = constrained_runtime_env({**scrub_node_host_runtime_env(body.env or {}, body.framework), **pm2_env(body.port)}, effective_resource_limits(body.resourceLimits))
-    start = guarded_command_with_env(body.rootPath, command, cwd=cwd, env=process_env)
-    if legacy_was_online and start.get("returncode") != 0:
-        guarded_command_with_env(body.rootPath, ["pm2", "restart", body.name], cwd=cwd, env=legacy_env)
-    elif legacy_process is not None and start.get("returncode") == 0:
-        legacy_delete = guarded_command_with_env(body.rootPath, ["pm2", "delete", body.name], cwd=cwd, env=legacy_env)
-        if legacy_delete.get("returncode") == 0:
-            guarded_command_with_env(body.rootPath, ["pm2", "save"], cwd=cwd, env=legacy_env)
-    save = guarded_command(body.rootPath, ["pm2", "save"], cwd=cwd) if start.get("returncode") == 0 else {
-        "dryRun": start.get("dryRun", False),
-        "command": ["pm2", "save"],
-        "cwd": cwd,
-        "stdout": "",
-        "stderr": "Skipped because pm2 start failed",
-        "returncode": 1,
-    }
-    jlist = pm2_processes(body.rootPath) if start.get("returncode") == 0 else {
-        "dryRun": start.get("dryRun", False),
-        "command": ["pm2", "jlist"],
-        "cwd": cwd,
-        "stdout": "[]",
-        "stderr": "Skipped because pm2 start failed",
-        "returncode": 1,
-    }
-    status = pm2_process_state(jlist, body.name)
-    jlist = summarize_pm2_processes(jlist, body.name)
-    verify = {
-        "dryRun": jlist.get("dryRun", False),
-        "command": ["pm2", "verify-online", body.name],
-        "cwd": cwd,
-        "stdout": status or "",
-        "stderr": "" if status == "online" or jlist.get("dryRun") else f"PM2 process {body.name} is {status or 'missing'}",
-        "returncode": 0 if status == "online" or jlist.get("dryRun") else 1,
-    }
-    return combine_pm2_results(body.rootPath, {"delete": delete, "start": start, "save": save, "jlist": jlist, "verify": verify}, ["delete", "start", "save", "jlist", "verify"])
+    with _panel_pm2_lock():
+        delete = guarded_command(body.rootPath, ["pm2", "delete", body.name], cwd=cwd)
+        if "not found" in (delete.get("stderr") or "").lower() or "not found" in (delete.get("stdout") or "").lower():
+            delete["returncode"] = 0
 
+        # Duplicate God Daemons for the same PM2_HOME race us for the listen port after
+        # delete. Free only the target port and reap empty orphans — never SIGSTOP.
+        panel_pm2_home = _panel_pm2_home()
+        reaped_stale = _reap_empty_stale_pm2_gods(panel_pm2_home) if DEPLOYMENT_COMMANDS_LIVE else []
+        freed_port = _free_listen_port(body.port) if body.port and DEPLOYMENT_COMMANDS_LIVE else {}
+        if DEPLOYMENT_COMMANDS_LIVE:
+            reaped_stale = [*reaped_stale, *_reap_empty_stale_pm2_gods(panel_pm2_home)]
+
+        command = [
+            "pm2",
+            "start",
+            start_command[0],
+            "--name",
+            body.name,
+            "--cwd",
+            cwd,
+            "--update-env",
+            "--output",
+            str(log_dir / "running-out.log"),
+            "--error",
+            str(log_dir / "running-error.log"),
+            "--merge-logs",
+            "--max-memory-restart",
+            f"{(effective_resource_limits(body.resourceLimits) or {}).get('memoryMaxMb', settings.deployment_memory_max_mb)}M",
+            # 3 s between crash-restarts so port is released before PM2 retries, preventing
+            # a tight loop that exhausts the restart counter and leaves the app permanently down.
+            "--restart-delay",
+            str(body.restartDelayMs or 3000),
+            "--",
+            *start_command[1:],
+        ]
+        # Runtime PORT must stay panel-owned so Nginx points at the process that actually starts.
+        process_env = constrained_runtime_env({**scrub_node_host_runtime_env(body.env or {}, body.framework), **pm2_env(body.port)}, effective_resource_limits(body.resourceLimits))
+        # Cap start so a wedged PM2 IPC cannot hold the deploy worker for minutes.
+        start = guarded_command_with_env(body.rootPath, command, cwd=cwd, env=process_env, timeout=90)
+        # If a raced listener stole the port during start, free once and retry.
+        if body.port and start.get("returncode") != 0 and (
+            "EADDRINUSE" in f"{start.get('stderr') or ''}{start.get('stdout') or ''}"
+            or start.get("returncode") == 124
+        ):
+            freed_port = _free_listen_port(body.port) if DEPLOYMENT_COMMANDS_LIVE else freed_port
+            if DEPLOYMENT_COMMANDS_LIVE:
+                reaped_stale = [*reaped_stale, *_reap_empty_stale_pm2_gods(panel_pm2_home)]
+            start = guarded_command_with_env(body.rootPath, command, cwd=cwd, env=process_env, timeout=90)
+        if legacy_was_online and start.get("returncode") != 0:
+            guarded_command_with_env(body.rootPath, ["pm2", "restart", body.name], cwd=cwd, env=legacy_env)
+        elif legacy_process is not None and start.get("returncode") == 0:
+            legacy_delete = guarded_command_with_env(body.rootPath, ["pm2", "delete", body.name], cwd=cwd, env=legacy_env)
+            if legacy_delete.get("returncode") == 0:
+                guarded_command_with_env(body.rootPath, ["pm2", "save"], cwd=cwd, env=legacy_env)
+        save = guarded_command(body.rootPath, ["pm2", "save"], cwd=cwd) if start.get("returncode") == 0 else {
+            "dryRun": start.get("dryRun", False),
+            "command": ["pm2", "save"],
+            "cwd": cwd,
+            "stdout": "",
+            "stderr": "Skipped because pm2 start failed",
+            "returncode": 1,
+        }
+        jlist = pm2_processes(body.rootPath) if start.get("returncode") == 0 else {
+            "dryRun": start.get("dryRun", False),
+            "command": ["pm2", "jlist"],
+            "cwd": cwd,
+            "stdout": "[]",
+            "stderr": "Skipped because pm2 start failed",
+            "returncode": 1,
+        }
+        status = pm2_process_state(jlist, body.name)
+        # Give PM2 a moment to flip waiting -> online after a clean port bind.
+        if status not in {"online", None} and start.get("returncode") == 0 and DEPLOYMENT_COMMANDS_LIVE:
+            time.sleep(2.0)
+            jlist = pm2_processes(body.rootPath)
+            status = pm2_process_state(jlist, body.name)
+        jlist = summarize_pm2_processes(jlist, body.name)
+        verify = {
+            "dryRun": jlist.get("dryRun", False),
+            "command": ["pm2", "verify-online", body.name],
+            "cwd": cwd,
+            "stdout": status or "",
+            "stderr": "" if status == "online" or jlist.get("dryRun") else f"PM2 process {body.name} is {status or 'missing'}",
+            "returncode": 0 if status == "online" or jlist.get("dryRun") else 1,
+            "reapedStalePm2": reaped_stale,
+            "freedPort": freed_port,
+        }
+        return combine_pm2_results(body.rootPath, {"delete": delete, "start": start, "save": save, "jlist": jlist, "verify": verify}, ["delete", "start", "save", "jlist", "verify"])
 
 def pm2_stop(body: ProcessRequest) -> dict:
     cwd = deployment_cwd(body.rootPath)
@@ -2030,6 +2196,8 @@ def git_sync(body: GitSyncRequest) -> dict:
                 "returncode": 1,
             }
     env = git_auth_env(body.gitToken)
+    if body.releaseId:
+        env["PANEL_DEPLOY_RELEASE_ID"] = body.releaseId
     safe = git_safe_directory(body.rootPath, target)
     if target.joinpath(".git").exists():
         remote = git_command_with_safe_directory(body.rootPath, target, ["git", "-C", str(target), "remote", "set-url", "origin", body.gitUrl], env=env, resource_limits=body.resourceLimits) if body.gitUrl else None
@@ -2746,17 +2914,16 @@ def _curl_public_route(server_name: str, path: str = "/", root_path: str | None 
     def probe(url: str, *, accept_http_errors: bool, loopback: bool, insecure_tls: bool = False) -> dict:
         command = [
             "curl",
+            "-4",
             "-sS",
             "-H", "Accept-Language: en-US,en;q=0.9,bn;q=0.8",
             "-H", "User-Agent: VPS-Panel-Healthcheck/1.0",
             "-H", f"Host: {primary}",
             "-H", f"X-Forwarded-Host: {primary}",
             "-H", "X-Forwarded-Proto: https",
-            "--retry", "5",
-            "--retry-delay", "2",
-            "--retry-connrefused",
-            "--connect-timeout", "5",
-            "--max-time", "30",
+            "--retry", "0",
+            "--connect-timeout", "3",
+            "--max-time", "6",
             "-w", "\n__http_code=%{http_code}\n__effective_url=%{url_effective}",
             url,
         ]
@@ -2767,7 +2934,13 @@ def _curl_public_route(server_name: str, path: str = "/", root_path: str | None 
                 "--resolve", f"{primary}:80:127.0.0.1",
                 "--resolve", f"{primary}:443:127.0.0.1",
             ]
-        raw = run_command(command, allow_live=DEPLOYMENT_COMMANDS_LIVE)
+        # Hard wall-clock kill: curl --max-time alone can hang on some CDN/DNS paths.
+        # Loopback probes stay short; public DNS probes get a slightly longer budget.
+        raw = run_command(
+            command,
+            allow_live=DEPLOYMENT_COMMANDS_LIVE,
+            timeout=8 if loopback else 10,
+        )
         stdout = raw.get("stdout") or ""
         http_code = 0
         effective_url = ""
@@ -2834,56 +3007,16 @@ def _curl_public_route(server_name: str, path: str = "/", root_path: str | None 
         return attach_laravel_diagnostics(result, root_path, framework)
 
     if use_https and result.get("returncode") == 0:
-        dns_probe = probe(f"https://{primary}{clean_path}", accept_http_errors=is_laravel, loopback=False)
-        server_ip = _server_primary_ip()
-        ip_probe = None
-        if server_ip:
-            ip_probe = probe(
-                f"https://{server_ip}{clean_path}",
-                accept_http_errors=is_laravel,
-                loopback=False,
-                insecure_tls=True,
-            )
+        # Loopback already proved nginx + upstream on this VPS. Do NOT probe public
+        # DNS/CDN here: many domains terminate on Hostinger/Cloudflare edges, and
+        # those curls can hang past --max-time and block deploy activation for minutes.
+        # Guardian/async watches can still inspect the public edge separately.
         result["loopbackProbe"] = {"httpCode": result.get("httpCode"), "returncode": result.get("returncode")}
         result["dnsProbe"] = {
-            "httpCode": dns_probe.get("httpCode"),
-            "returncode": dns_probe.get("returncode"),
-            "stderr": dns_probe.get("stderr"),
+            "skipped": True,
+            "reason": "Public DNS/CDN probe skipped after healthy loopback to avoid deploy hangs",
         }
-        if server_ip:
-            result["serverIpProbe"] = {
-                "serverIp": server_ip,
-                "httpCode": ip_probe.get("httpCode") if ip_probe else None,
-                "returncode": ip_probe.get("returncode") if ip_probe else None,
-                "stderr": ip_probe.get("stderr") if ip_probe else None,
-            }
-        dns_failed_ssl = dns_probe.get("returncode") in {35, 51, 60}
-        ip_failed_ssl = bool(ip_probe and ip_probe.get("returncode") in {35, 51, 60})
-        if dns_failed_ssl or ip_failed_ssl:
-            result["degraded"] = True
-            result["returncode"] = 0
-            hints = [
-                "Local nginx HTTPS on 127.0.0.1:443 works, but the public internet path does not serve a valid certificate for this hostname.",
-                "Point DNS A record for this hostname to this VPS IP"
-                + (f" ({server_ip})" if server_ip else "")
-                + ", set Cloudflare to DNS only (grey cloud) or SSL Full, and disable browser VPN while testing.",
-            ]
-            if dns_failed_ssl and not ip_failed_ssl and server_ip:
-                hints.append(
-                    f"DNS may not point to this server yet (public DNS SSL failed; direct VPS IP probe returncode={ip_probe.get('returncode')})."
-                )
-            elif ip_failed_ssl:
-                hints.append(
-                    "Port 443 on this server's public IP is not serving valid TLS (another service may own 443, or nginx is not listening on the public interface)."
-                )
-            result["stderr"] = " ".join(hints)
-            return attach_laravel_diagnostics(result, root_path, framework)
-        if dns_probe.get("returncode") not in {0, None} and dns_probe.get("httpCode", 0) >= 400:
-            result["degraded"] = True
-            result["stderr"] = (
-                f"Public DNS HTTPS check returned HTTP {dns_probe.get('httpCode')} "
-                f"(local loopback check was {result.get('httpCode')})."
-            )
+        result["serverIpProbe"] = {"skipped": True}
 
     return result
 

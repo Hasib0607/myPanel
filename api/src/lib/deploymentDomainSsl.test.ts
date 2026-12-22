@@ -2,6 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 
+test("deferred SSL queue jobs are not mistaken for installed HTTPS", async () => {
+  const { waitForQueueJob } = await import("./deploymentDomainSsl.js");
+  for (const result of [{ skipped: true, reason: "DNS points elsewhere" }, { pendingDns: true, message: "Waiting for DNS" }]) {
+    await assert.rejects(waitForQueueJob({ getState: async () => "completed", returnvalue: result } as any), /SSL request deferred/);
+  }
+  const installed = { certificate: "ready" };
+  assert.equal(await waitForQueueJob({ getState: async () => "completed", returnvalue: installed } as any), installed);
+});
+
 test("subdomain bindings fall back to the file-manager subdomain root", async () => {
   const { boundDomainFromBinding, deploymentFallbackRootPath } = await import("./deploymentDomainSsl.js");
   const bound = boundDomainFromBinding({

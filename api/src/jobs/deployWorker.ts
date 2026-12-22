@@ -34,6 +34,10 @@ import { sanitizePrismaJson, sanitizePrismaText } from "../lib/prismaSanitize.js
 import { deleteSecret, getSecret, putSecret } from "../lib/secrets.js";
 import { sysagent } from "../lib/sysagent.js";
 import { currentVpsIp } from "../lib/serverIp.js";
+import { resolvePublicA } from "../lib/publicDns.js";
+import { selectDeploymentProbeDomain } from "../lib/deploymentProbeDomain.js";
+import { githubHttpsRepositoryUrl, retrySourceTransport, tlsRepairWarning } from "../lib/deploymentTransportRecovery.js";
+import { isolateDeploymentDomain } from "../lib/deploymentDomainIsolation.js";
 import {
   deploymentWorkerMax,
   inferredLaravelManagedProcesses,
@@ -45,7 +49,7 @@ import { normalizeDeploymentResourcePolicy } from "../lib/deploymentResourcePoli
 import { calculateDeployMemoryBudget } from "../lib/deploymentResourceBudget.js";
 import { nextMiddlewareProxyRepairEligible, nodeBuildTerminatedByMemorySignal } from "../lib/deploymentBuildFailures.js";
 import { deploymentManualStopRequested } from "../lib/deploymentStopControl.js";
-import { sslQueue } from "./queues.js";
+import { sslQueue, guardianQueue } from "./queues.js";
 import { runDomainHostSync } from "../lib/domainHostSync.js";
 import {
   type BoundDomain,
@@ -316,9 +320,18 @@ async function cancelReleaseForManualStop(deploymentId: string, releaseId: strin
   });
 }
 
-async function activateDeploymentArtifact(deployment: DeploymentWithWorkerRelations, releaseId: string | undefined, artifactRootPath: string | null) {
+class ReleaseCancelledError extends Error {
+  constructor() { super("Release cancelled by user"); }
+}
+async function assertReleaseNotCancelled(releaseId: string | undefined) {
+  if (!releaseId) return;
+  const release = await prisma.deploymentRelease.findUnique({ where: { id: releaseId }, select: { status: true } });
+  if (!release || release.status === "CANCELLED") throw new ReleaseCancelledError();
+}
+
+async function activateDeploymentArtifact(deployment: DeploymentWithWorkerRelations, releaseId: string | undefined, artifactRootPath: string | null, terminalStatus: "SUCCEEDED" | "ROLLED_BACK") {
   const currentConfig = deploymentProcessConfig(deployment.processConfig);
-  if (!artifactRootPath && !currentConfig.activeArtifactPath) return deployment;
+
   const nextProcessConfig = {
     ...currentConfig
   };
@@ -327,19 +340,19 @@ async function activateDeploymentArtifact(deployment: DeploymentWithWorkerRelati
   } else {
     delete nextProcessConfig.activeArtifactPath;
   }
-  if (releaseId) {
-    await prisma.deploymentRelease.updateMany({
-      where: { id: releaseId, status: { not: "CANCELLED" } },
-      data: {
-        sourcePath: deployment.rootPath,
-        artifactPath: artifactRootPath
-      }
+  return prisma.$transaction(async (tx) => {
+    if (releaseId) {
+      const updated = await tx.deploymentRelease.updateMany({
+        where: { id: releaseId, status: { not: "CANCELLED" } },
+        data: { sourcePath: deployment.rootPath, artifactPath: artifactRootPath, status: terminalStatus }
+      });
+      if (!updated.count) throw new ReleaseCancelledError();
+    }
+    return tx.deployment.update({
+      where: { id: deployment.id },
+      data: { processConfig: nextProcessConfig as Prisma.InputJsonValue },
+      include: deploymentWorkerInclude
     });
-  }
-  return prisma.deployment.update({
-    where: { id: deployment.id },
-    data: { processConfig: nextProcessConfig as Prisma.InputJsonValue },
-    include: deploymentWorkerInclude
   });
 }
 
@@ -766,15 +779,29 @@ async function resetBuildLogs(deploymentId: string) {
 }
 
 async function runStep<T>(deploymentId: string, releaseId: string | undefined, step: DeployStep, message: string, fn: () => Promise<T>) {
+  await assertReleaseNotCancelled(releaseId);
   await writeLog(deploymentId, releaseId, step, `${message} started`);
+  // Retry delivery while an in-flight command is running, including transient agent outages.
+  let checkingCancellation = false;
+  const cancellationWatch = releaseId ? setInterval(() => {
+    if (checkingCancellation) return;
+    checkingCancellation = true;
+    void (async () => {
+      const release = await prisma.deploymentRelease.findUnique({ where: { id: releaseId }, select: { status: true } });
+      if (release?.status === "CANCELLED") await sysagent.deploymentCancelRelease({ releaseId });
+    })().catch(() => undefined).finally(() => { checkingCancellation = false; });
+  }, 2000) : undefined;
   try {
     const result = await fn();
+    await assertReleaseNotCancelled(releaseId);
     await writeLog(deploymentId, releaseId, step, `${message} completed`, { result: sanitizePrismaJson(JSON.parse(JSON.stringify(result ?? null))) });
     return result;
   } catch (error) {
     const detail = sanitizePrismaText(error instanceof Error ? error.message : "Unknown deployment step error");
     await writeLog(deploymentId, releaseId, step, `${message} failed`, { error: detail }, "error");
     throw error;
+  } finally {
+    if (cancellationWatch) clearInterval(cancellationWatch);
   }
 }
 
@@ -1538,6 +1565,21 @@ function deploymentRouteDomains(deployment: { domain?: BoundDomain | null; domai
   });
 }
 
+async function deploymentValidationDomain(deployment: DeploymentWithWorkerRelations, releaseId: string | undefined) {
+  const primary = deploymentDomain(deployment);
+  const domains = deploymentRouteDomains(deployment);
+  if (!["NEXTJS", "NODEJS"].includes(deployment.framework) || domains.length < 2) return primary;
+  const selected = await selectDeploymentProbeDomain(primary, domains, await currentVpsIp(), resolvePublicA, deploymentHttpsReady);
+  if (selected && selected.name !== primary?.name) {
+    await writeLog(deployment.id, releaseId, "HEALTH_CHECK", "Using bound HTTPS domain for shared deployment validation", {
+      configuredPrimary: primary?.name,
+      validationDomain: selected.name,
+      reason: "Primary public DNS points elsewhere; validating this release through a bound domain served by this VPS. Configured primary is unchanged."
+    }, "warn");
+  }
+  return selected;
+}
+
 async function refreshDeploymentDomainHostState(deploymentId: string, releaseId: string | undefined, routeDomains: BoundDomain[]) {
   const domainNames = [...new Set(routeDomains.map((domain) => domain.name.toLowerCase()).filter(Boolean))];
   if (domainNames.length === 0) return null;
@@ -1949,7 +1991,7 @@ function isSslProtocolPublicRouteIssue(result: unknown, warning: string | null |
   const route = result as { returncode?: number; stderr?: string; httpCode?: number };
   const text = `${warning ?? ""} ${route.stderr ?? ""}`;
   return route.returncode === 35
-    || route.returncode === 60
+    || [51, 58, 60, 77, 83, 90, 91].includes(route.returncode ?? 0)
     || /SSL handshake failed|invalid SSL response|ERR_SSL_PROTOCOL|SSL_PROTOCOL_ERROR|no alternative certificate subject name matches|certificate subject name|curl:\s*\(60\)/i.test(text);
 }
 
@@ -2329,7 +2371,25 @@ async function validatePublicStaticAssets(
   throw new Error(failure);
 }
 
-async function optionalPublicRouteWarning(
+async function optionalPublicRouteWarning(...args: Parameters<typeof publicRouteWarningWithRepair>) {
+  const [deploymentId, releaseId, label, deployment] = args;
+  const result = await isolateDeploymentDomain(deployment.domain?.name ?? deployment.slug, label, () => publicRouteWarningWithRepair(...args));
+  if (!result.ok) {
+    await writeLog(deploymentId, releaseId, "HEALTH_CHECK", "Skipped failed domain check; application deployment continues", { domain: deployment.domain?.name, warning: result.warning }, "warn");
+    return result.warning;
+  }
+  return result.value;
+}
+
+async function runDeploymentDomainTask<T>(deploymentId: string, releaseId: string | undefined, domain: string, task: string, operation: () => Promise<T>) {
+  const result = await isolateDeploymentDomain(domain, task, operation);
+  if (!result.ok) {
+    await writeLog(deploymentId, releaseId, "CONFIGURING_PROXY", "Skipped failed domain task; application deployment continues", { domain, task, warning: result.warning }, "warn");
+  }
+  return result;
+}
+
+async function publicRouteWarningWithRepair(
   deploymentId: string,
   releaseId: string | undefined,
   label: string,
@@ -2368,29 +2428,14 @@ async function optionalPublicRouteWarning(
       envVars = deploymentRuntimeEnvWithPublicUrl(envVars, domain, routeDomains, deployment.framework, true, deployment.port);
     }
     envVars = await ensureLaravelAppKey(deploymentId, releaseId, appPath, deployment.port, envVars);
-    await runStep(deploymentId, releaseId, "HEALTH_CHECK", "Guardian preflight repair", () =>
-      runGuardianDeploymentRepair({ rootPath: appPath, framework: deployment.framework, envVars })
-    ).then(async (repair) => {
-      const repairedKey = (repair as { appKey?: string }).appKey;
-      if (repairedKey) {
-        envVars.APP_KEY = repairedKey;
-        await upsertDeploymentEnvValue(deploymentId, "APP_KEY", repairedKey);
-      }
-      return repair;
+    // Do NOT run unconditional Guardian repair + process restart + 5s sleep here.
+    // By this point localhost health already passed and PHP-FPM is serving the site.
+    // The old preflight always re-ran artisan optimize/config/cache/route/view:clear
+    // and reloaded FPM, which made Laravel auto-deploys look stuck for minutes even
+    // when nothing was wrong. Failure handling below still repairs + restarts.
+    await writeLog(deploymentId, releaseId, "HEALTH_CHECK", "Skipped Laravel Guardian preflight repair before public check", {
+      reason: "Runtime health already passed; public-route failure path still runs Guardian repair if needed"
     });
-    await runStep(deploymentId, releaseId, "HEALTH_CHECK", "Guardian preflight process restart", () =>
-      restartDeploymentProcess({
-        deploymentId,
-        slug: deployment.slug,
-        appPath,
-        port: deployment.port,
-        processManager,
-        startCommand: renderStartCommand(deployment),
-        envVars,
-        logDir: deploymentLogDir(deployment.slug)
-      })
-    );
-    await guardianRepairSleep(5000);
   }
 
   const httpsReady = await deploymentHttpsReady(domain);
@@ -2560,19 +2605,32 @@ async function optionalPublicRouteWarning(
     await writeLog(deploymentId, releaseId, "HEALTH_CHECK", `${label} failed; running public-route repair`, { warning: firstMessage }, "warn");
 
     if (isSslProtocolPublicRouteIssue(publicRoute, firstMessage)) {
-      const sslRepairWarning = await repairDeploymentSslAccess(deploymentId, releaseId, { ...deployment, rootPath: appPath }, domain);
-      await guardianRepairSleep(2000);
-      const retryHttpsReady = await deploymentHttpsReady(domain);
-      publicRoute = await runStep(deploymentId, releaseId, "HEALTH_CHECK", `${label} retry after SSL/nginx repair`, () =>
-        sysagent.deploymentPublicRoute({ serverName: deploymentServerName(domain), rootPath: appPath, framework: deployment.framework, requireHttps: retryHttpsReady })
-      );
-      const warning = (await assertPublicRouteResult(publicRoute, label, deployment, appPath)) ?? sslRepairWarning;
-      if (!warning) {
-        await writeLog(deploymentId, releaseId, "HEALTH_CHECK", `${label} recovered after SSL/nginx repair`);
-        const staticAssetWarning = await validatePublicStaticAssets(deploymentId, releaseId, label, deployment, appPath, publicRoute, await deploymentHttpsReady(domain));
-        if (staticAssetWarning) return staticAssetWarning;
+      const tlsWarning = await tlsRepairWarning(async () => {
+        const sslRepairWarning = await repairDeploymentSslAccess(deploymentId, releaseId, { ...deployment, rootPath: appPath }, domain);
+        await guardianRepairSleep(2000);
+        const retryHttpsReady = await deploymentHttpsReady(domain);
+        publicRoute = await runStep(deploymentId, releaseId, "HEALTH_CHECK", `${label} retry after SSL/nginx repair`, () =>
+          sysagent.deploymentPublicRoute({ serverName: deploymentServerName(domain), rootPath: appPath, framework: deployment.framework, requireHttps: retryHttpsReady })
+        );
+        const warning = (await assertPublicRouteResult(publicRoute, label, deployment, appPath)) ?? sslRepairWarning;
+        if (!warning) {
+          await writeLog(deploymentId, releaseId, "HEALTH_CHECK", `${label} recovered after SSL/nginx repair`);
+          const staticAssetWarning = await validatePublicStaticAssets(deploymentId, releaseId, label, deployment, appPath, publicRoute, await deploymentHttpsReady(domain));
+          if (staticAssetWarning) return staticAssetWarning;
+        }
+        return warning;
+      }, (error) => isMissingPublicStaticAssetsFailure(error)
+        || /\bHTTP [45]\d\d\b/.test(error instanceof Error ? error.message : String(error)));
+      if (tlsWarning) {
+        await guardianQueue.add("ssl-renew-watch", { source: "deployment-tls-warning", deploymentId }, {
+          jobId: `deployment-tls-repair-${deploymentId}-${Math.floor(Date.now() / 900_000)}`,
+          delay: 30_000, attempts: 3, backoff: { type: "exponential", delay: 30_000 },
+          removeOnComplete: 100, removeOnFail: 100
+        }).catch(async (error) => {
+          await writeLog(deploymentId, releaseId, "HEALTH_CHECK", "Could not queue TLS renewal watch; scheduled Guardian watch remains available", { error: String(error) }, "warn");
+        });
       }
-      return warning;
+      return tlsWarning;
     }
 
     envVars = await ensureLaravelAppKey(deploymentId, releaseId, appPath, deployment.port, envVars);
@@ -3732,7 +3790,7 @@ async function shouldRunDatabaseMigration(
 }
 
 async function githubCloneToken(sourceProvider: string, gitUrl: string | null, accountId?: string | null) {
-  if (sourceProvider !== "GITHUB" || !gitUrl?.startsWith("https://github.com/")) return null;
+  if (sourceProvider !== "GITHUB" || !githubHttpsRepositoryUrl(gitUrl)) return null;
   if (accountId) {
     const accountToken = await getSecret(accountGithubTokenSecretRef(accountId));
     if (accountToken) return accountToken;
@@ -4321,8 +4379,9 @@ async function processLifecycleAction(action: string, deploymentId: string, rele
       await assertNextProductionBuildReady(deployment.id, releaseId, deployment.framework, appPath);
     }
     const processManager = deployment.processManager ?? defaultProcessManagerByFramework[deployment.framework];
-    const domain = deploymentDomain(deployment);
+    const domain = processAction === "stop" ? deploymentDomain(deployment) : await deploymentValidationDomain(deployment, releaseId);
     const routeDomains = deploymentRouteDomains(deployment);
+    const lifecycleDomainWarnings: string[] = [];
     const runtimeEnvVars = deploymentRuntimeEnvWithPublicUrl(envVars, domain, routeDomains, deployment.framework, false, deployment.port);
 
     if (processAction !== "stop" && domain && await deploymentRunsLaravel(deployment.framework, appPath)) {
@@ -4336,9 +4395,8 @@ async function processLifecycleAction(action: string, deploymentId: string, rele
       && !(await deploymentHasLaravelPublicIndex(appPath))
     );
     if (processAction !== "stop" && domain && lifecycleBackendOnlyLaravel && await staticRootHasIndex(deploymentFallbackRootPath(domain))) {
-      await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Backend-only Laravel indexed public fallback config", () =>
-        publishPublicHtmlNginxVhost(domain)
-      );
+      const result = await runDeploymentDomainTask(deployment.id, releaseId, domain.name, "backend-only public route", () => publishPublicHtmlNginxVhost(domain));
+      if (!result.ok) lifecycleDomainWarnings.push(result.warning);
     } else if (processAction !== "stop" && domain && lifecycleBackendOnlyLaravel) {
       const retireResult = await retireStaleBackendOnlyPublicRoute(deployment.id, releaseId, domain);
       await writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", "Skipped public route for backend-only Laravel deployment", {
@@ -4351,22 +4409,28 @@ async function processLifecycleAction(action: string, deploymentId: string, rele
     if (processAction !== "stop" && routeDomains.length > 0 && !lifecycleBackendOnlyLaravel) {
       await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Link deployment domains", async () =>
         Promise.all(routeDomains.map((routeDomain) =>
-          ensureParentDomainDeploymentProxy(deployment.id, routeDomain).then(() => ({
+          runDeploymentDomainTask(deployment.id, releaseId, routeDomain.name, "domain binding", () => ensureParentDomainDeploymentProxy(deployment.id, routeDomain)).then((result) => ({
             domain: routeDomain.name,
             domainId: routeDomain.id,
-            fallbackRootPath: deploymentFallbackRootPath(routeDomain)
+            fallbackRootPath: deploymentFallbackRootPath(routeDomain),
+            skipped: !result.ok
           }))
         ))
       );
       for (const routeDomain of routeDomains) {
-        await publishDeploymentNginxRoute(
-          deployment.id,
-          releaseId,
-          { ...deployment, rootPath: appPath },
-          routeDomain,
-          await deploymentHttpsReady(routeDomain),
-          `Nginx proxy config for ${routeDomain.name}`
-        );
+        const result = await runDeploymentDomainTask(deployment.id, releaseId, routeDomain.name, "domain proxy", async () => {
+          const httpsReady = await deploymentHttpsReady(routeDomain);
+          if (deploymentWantsSsl(routeDomain) && !httpsReady) throw new Error("HTTPS certificate is not ready; existing domain route is unchanged and scheduled SSL renewal remains enabled.");
+          return publishDeploymentNginxRoute(
+            deployment.id,
+            releaseId,
+            { ...deployment, rootPath: appPath },
+            routeDomain,
+            httpsReady,
+            `Nginx proxy config for ${routeDomain.name}`
+          );
+        });
+        if (!result.ok) lifecycleDomainWarnings.push(result.warning);
       }
     }
 
@@ -4378,6 +4442,40 @@ async function processLifecycleAction(action: string, deploymentId: string, rele
     }
     const runtimePolicy = normalizeDeploymentResourcePolicy(deployment.processConfig);
     const runtimeResourceLimits = deploymentRuntimeResourceLimits(deployment.processConfig);
+
+    // Prevent EADDRINUSE: stop any orphan process occupying the port before start/restart
+    if (processAction !== "stop") {
+      try {
+        const portConflict = await livePortConflict(deployment.port, deployment);
+        if (portConflict) {
+          await writeLog(deployment.id, releaseId, "STARTING", "Stopping existing process on port before lifecycle action", {
+            port: deployment.port,
+            action: processAction,
+            reason: portConflict
+          }, "warn");
+          await runStep(deployment.id, releaseId, "STARTING", "Pre-lifecycle process stop", () =>
+            sysagent.deploymentProcess({
+              deploymentId: deployment.id,
+              name: deployment.slug,
+              rootPath: appPath,
+              action: "stop",
+              processManager,
+              startCommand: renderStartCommand(deployment),
+              port: deployment.port,
+              env: runtimeEnvVars,
+              logDir: deploymentLogDir(deployment.slug),
+              framework: deployment.framework
+            })
+          );
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+      } catch (stopError) {
+        await writeLog(deployment.id, releaseId, "STARTING", "Pre-lifecycle process stop skipped", {
+          error: stopError instanceof Error ? stopError.message : String(stopError)
+        }, "warn");
+      }
+    }
+
     const result = await runLiveDeploymentProcess(
       deployment.id,
       releaseId,
@@ -4469,7 +4567,7 @@ async function processLifecycleAction(action: string, deploymentId: string, rele
       }, "warn");
     }
 
-    const healthStatus = publicRouteWarning || healthOutcome.degraded ? "DEGRADED" : "HEALTHY";
+    const healthStatus = publicRouteWarning || lifecycleDomainWarnings.length || healthOutcome.degraded ? "DEGRADED" : "HEALTHY";
     await prisma.deployment.update({ where: { id: deployment.id }, data: { status: "RUNNING", healthStatus, lastHealthCheckAt: new Date() } });
     return { result, health, status: "RUNNING", healthStatus, publicRouteWarning };
   } catch (error) {
@@ -4499,7 +4597,9 @@ async function processDeploy(action: string, deploymentId: string, releaseId: st
     return { dryRun: false, completed: false, cancelled: true, status: "STOPPED", healthStatus: "DOWN" };
   }
   const release = releaseId ? await prisma.deploymentRelease.findUnique({ where: { id: releaseId } }) : null;
+  if (release?.status === "CANCELLED") return { cancelled: true, completed: false };
   let artifactRootPath: string | null = null;
+  let runtimeSwitchStarted = false;
   if (action !== "rollback") {
     await resetBuildLogs(deployment.id);
   }
@@ -4551,18 +4651,39 @@ async function processDeploy(action: string, deploymentId: string, releaseId: st
     if ((deployment.gitUrl || action === "pull") && !rollbackArtifactPath) {
       await assertDeploymentNotManuallyStopped(deployment.id);
       const gitToken = await githubCloneToken(deployment.sourceProvider, deployment.gitUrl, deployment.accountId);
+      const transportGitUrl = gitToken ? githubHttpsRepositoryUrl(deployment.gitUrl) ?? deployment.gitUrl : deployment.gitUrl;
+      if (transportGitUrl !== deployment.gitUrl) {
+        await writeLog(deployment.id, releaseId, "CLONING", "Using connected GitHub token over verified HTTPS instead of repository SSH", {
+          reason: "Existing repository authorization avoids dependency on the SSH deploy key; saved repository URL is unchanged."
+        });
+      }
       const commitSha = sourceSyncCommitSha(action, release, deployment);
-      const syncResult = await runStep(deployment.id, releaseId, "CLONING", "Source sync", () =>
-        sysagent.deploymentGitSync({
+      let useSshFallback = false;
+      const syncResult = await retrySourceTransport(async () => {
+        const sync = () => runStep(deployment.id, releaseId, "CLONING", "Source sync", () => sysagent.deploymentGitSync({
           rootPath: workingRootPath,
-          gitUrl: artifactRootPath ? deployment.gitUrl : action === "pull" ? null : deployment.gitUrl,
+          releaseId,
+          gitUrl: artifactRootPath ? (useSshFallback ? deployment.gitUrl : transportGitUrl) : action === "pull" && transportGitUrl === deployment.gitUrl ? null : useSshFallback ? deployment.gitUrl : transportGitUrl,
           branch: deployment.branch,
           commitSha,
-          gitToken,
+          gitToken: useSshFallback ? null : gitToken,
           resourceLimits: deployBudget.resourceLimits
-        })
-      );
-      assertCommandTree(syncResult, "Source sync");
+        }));
+        try {
+          const result = await sync();
+          assertCommandTree(result, "Source sync");
+          return result;
+        } catch (error) {
+          if (transportGitUrl === deployment.gitUrl || useSshFallback) throw error;
+          useSshFallback = true;
+          await writeLog(deployment.id, releaseId, "CLONING", "Connected HTTPS transport failed; trying configured repository SSH with host verification", {}, "warn");
+          const result = await sync();
+          assertCommandTree(result, "Source sync");
+          return result;
+        }
+      }, async (attempt, error) => {
+        await writeLog(deployment.id, releaseId, "CLONING", "Retrying transient repository transport failure", { attempt, error: error.message }, "warn");
+      }, guardianRepairSleep);
       await syncReleaseCommitInfo(releaseId, gitSyncCommitInfo(syncResult));
     } else {
       await writeLog(deployment.id, releaseId, "CLONING", "Source sync skipped", {
@@ -4607,11 +4728,12 @@ async function processDeploy(action: string, deploymentId: string, releaseId: st
     workingRootPath = path.resolve(appPath, deployment.rootDirectory && deployment.rootDirectory !== "." ? ".." : ".");
     await quarantineParentNodeLockfilesForRelease(deployment.id, releaseId, deployment.framework, appPath, deployment.rootPath);
     deployBudget = await prepareDeployResourceBudget(deployment.id, releaseId, appPath);
-    let domain = deploymentDomain(deployment);
+    let domain = await deploymentValidationDomain(deployment, releaseId);
     let routeDomains = deploymentRouteDomains(deployment);
-    let envVars = {
+    let envVars: Record<string, string> = {
       ...deploymentRuntimeEnvWithPublicUrl(await resolveEnvVars(deployment.env), domain, routeDomains, deployment.framework, false, deployment.port),
-      ...deployBudget.env
+      ...deployBudget.env,
+      ...(releaseId ? { PANEL_DEPLOY_RELEASE_ID: releaseId } : {})
     };
     const databaseRuntime = await buildDatabaseRuntimeEnv(deployment, envVars, { releaseId });
     envVars = databaseRuntime.envVars;
@@ -5019,192 +5141,218 @@ async function processDeploy(action: string, deploymentId: string, releaseId: st
       && await deploymentRunsLaravel(deployment.framework, appPath)
       && !(await deploymentHasLaravelPublicIndex(appPath))
     );
-    if (domain && backendOnlyLaravel) {
-      const fallbackRootPath = deploymentFallbackRootPath(domain);
-      const hasFallbackIndex = await staticRootHasIndex(fallbackRootPath);
-      if (hasFallbackIndex) {
-        await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Backend-only Laravel public fallback config", () =>
-          publishPublicHtmlNginxVhost(domain)
-        );
-      } else {
-        await retireStaleBackendOnlyPublicRoute(deployment.id, releaseId, domain);
-      }
-      await writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", hasFallbackIndex ? "Published indexed public_html fallback for backend-only Laravel deployment" : "Skipped public route for backend-only Laravel deployment", {
-        domain: domain.name,
-        appPath,
-        fallbackRootPath,
-        reason: hasFallbackIndex
-          ? "No public/index.php exists, so the idle worker-safe process does not listen on the managed web port. The indexed public_html site was published instead."
-          : "No public/index.php exists and public_html has no index file. The Laravel process can still run as backend-only/worker-safe."
-      }, "warn");
-    }
-    if (routeDomains.length > 0 && !backendOnlyLaravel) {
-      await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Link deployment domains", async () =>
-        Promise.all(routeDomains.map((routeDomain) =>
-          ensureParentDomainDeploymentProxy(deployment.id, routeDomain).then(() => ({
-            domain: routeDomain.name,
-            domainId: routeDomain.id,
-            fallbackRootPath: deploymentFallbackRootPath(routeDomain)
-          }))
-        ))
-      );
-    }
-    await repairSysagentLiveCommandsForDeployment(
-      deployment.id,
-      releaseId,
-      "before nginx proxy and SSL"
-    ).catch(() => undefined);
     let proxyHttpsReady = false;
     let sslDeploymentWarning: string | null = null;
-    if (domain && !backendOnlyLaravel) {
-      const tlsSync = await syncDeploymentTlsWithCertificate(domain);
-      if (!tlsSync.domain) {
-        throw new Error(`Could not resolve deployment domain for ${deployment.slug}`);
+    const configuredDomainName = domain?.name;
+    const domainConfiguration = await runDeploymentDomainTask(deployment.id, releaseId, configuredDomainName ?? deployment.slug, "domain configuration", async () => {
+      if (domain && backendOnlyLaravel) {
+        const fallbackRootPath = deploymentFallbackRootPath(domain);
+        const hasFallbackIndex = await staticRootHasIndex(fallbackRootPath);
+        if (hasFallbackIndex) {
+          await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Backend-only Laravel public fallback config", () =>
+            publishPublicHtmlNginxVhost(domain)
+          );
+        } else {
+          await retireStaleBackendOnlyPublicRoute(deployment.id, releaseId, domain);
+        }
+        await writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", hasFallbackIndex ? "Published indexed public_html fallback for backend-only Laravel deployment" : "Skipped public route for backend-only Laravel deployment", {
+          domain: domain.name,
+          appPath,
+          fallbackRootPath,
+          reason: hasFallbackIndex
+            ? "No public/index.php exists, so the idle worker-safe process does not listen on the managed web port. The indexed public_html site was published instead."
+            : "No public/index.php exists and public_html has no index file. The Laravel process can still run as backend-only/worker-safe."
+        }, "warn");
       }
-      const primaryDomain = tlsSync.domain;
-      domain = primaryDomain;
-      proxyHttpsReady = tlsSync.httpsReady;
-      await publishDeploymentNginxRoute(
+      if (routeDomains.length > 0 && !backendOnlyLaravel) {
+        await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Link deployment domains", async () =>
+          Promise.all(routeDomains.map((routeDomain) =>
+            runDeploymentDomainTask(deployment.id, releaseId, routeDomain.name, "domain binding", () => ensureParentDomainDeploymentProxy(deployment.id, routeDomain)).then((result) => ({
+              domain: routeDomain.name,
+              domainId: routeDomain.id,
+              fallbackRootPath: deploymentFallbackRootPath(routeDomain),
+              skipped: !result.ok
+            }))
+          ))
+        );
+      }
+      await repairSysagentLiveCommandsForDeployment(
         deployment.id,
         releaseId,
-        { ...deployment, rootPath: appPath },
-        primaryDomain,
-        proxyHttpsReady,
-        `Nginx proxy config for ${primaryDomain.name}`
-      );
-      const secondaryRouteDomains = routeDomains.filter((routeDomain) => routeDomain.name.toLowerCase() !== primaryDomain.name.toLowerCase());
-      if (secondaryRouteDomains.length > 0) {
-        await writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", "Deferred secondary domain proxy refresh until after release activation", {
-          primaryDomain: primaryDomain.name,
-          deferredDomains: secondaryRouteDomains.map((routeDomain) => routeDomain.name),
-          reason: "Existing secondary routes point at the same managed upstream port, so refreshing every vhost before process start delays latest-code activation."
-        }, "warn");
-      }
-    } else {
-      await writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", "Nginx proxy config skipped", {
-        reason: backendOnlyLaravel
-          ? "Backend-only Laravel deployment has no public web process; stale public route was retired."
-          : "No linked domain; deployment will remain reachable through its managed internal port."
-      });
-    }
-
-    if (domain && !backendOnlyLaravel && !proxyHttpsReady) {
-      const wildcard = isWildcardHostname(domain.name);
-      await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Prepare ACME webroot", async () => {
-        if (wildcard) {
-          return {
-            skipped: true,
-            reason: "Wildcard certificates use DNS-01 validation, not HTTP ACME webroot validation.",
-            domain: domain!.name
-          };
+        "before nginx proxy and SSL"
+      ).catch(() => undefined);
+      if (domain && !backendOnlyLaravel) {
+        if (deploymentWantsSsl(domain) && !await deploymentHttpsReady(domain)) {
+          throw new Error("HTTPS certificate is expired, missing or unusable; skipped this domain without changing its existing route. Scheduled SSL renewal remains enabled.");
         }
-        await ensureAcmeWebroot(domain);
-        return { domain: domain!.name };
-      });
-      const includeWww = wildcard ? false : await wwwPointsToThisVps(domain);
-      const serverName = deploymentServerName({ ...domain, includeWww });
-      const sslJob = await sslQueue.add("issue", deploymentSslQueuePayload(domain, "deployment", includeWww));
-      try {
-        await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "SSL certificate issue", async () => {
-          await waitForQueueJob(sslJob);
-          return { queued: true, jobId: sslJob.id, completed: true };
-        });
-        proxyHttpsReady = true;
-        const httpsSslPaths = await deploymentSslCertificatePathsWhenReady(domain);
-        const httpsNginx = await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Nginx HTTPS proxy config", () =>
-          publishDeploymentProxyNginx({
-            deploymentId: deployment.id,
-            fqdn: deploymentServerName({ ...domain!, includeWww }) ?? domain!.name,
-            upstreamPort: deployment.port,
-            rootPath: appPath,
-            framework: deployment.framework,
-            startCommand: deployment.startCommand,
-            publicDirectory: deployment.publicDirectory,
-            outputDirectory: deployment.outputDirectory,
-            fallbackRootPath: deploymentFallbackRootPath(domain),
-            forceHttps: true,
-            ...httpsSslPaths
-          })
-        );
-        assertLiveResult((httpsNginx as { write?: unknown }).write, "Nginx HTTPS proxy config write");
-        assertLiveResult((httpsNginx as { enable?: unknown }).enable, "Nginx HTTPS proxy config enable");
-        assertLiveResult((httpsNginx as { test?: unknown }).test, "Nginx HTTPS config test");
-        assertLiveResult((httpsNginx as { reload?: unknown }).reload, "Nginx HTTPS reload");
-        envVars = deploymentRuntimeEnvWithPublicUrl(envVars, domain, routeDomains, deployment.framework, true, deployment.port);
-        if (await deploymentRunsLaravel(deployment.framework, appPath)) {
-          envVars = await ensureLaravelAppKey(deployment.id, releaseId, appPath, deployment.port, envVars);
+        const tlsSync = await syncDeploymentTlsWithCertificate(domain);
+        if (!tlsSync.domain) {
+          throw new Error(`Could not resolve deployment domain for ${deployment.slug}`);
         }
-      } catch (error) {
-        const sslDetail = error instanceof Error ? error.message : String(error);
-        domain = await disableDeploymentTlsInDatabase(domain, { clearForceSsl: false });
-        sslDeploymentWarning = `SSL is pending for ${domain.name}; deployment stayed live over HTTP. ${sslDetail}`;
-        await writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", "SSL certificate issue warning", {
-          warning: sslDetail,
-          hint: `Use http://${domain.name}/ until SSL succeeds. Check ALLOW_LIVE_SSL=true, certbot installed, and DNS A record for ${domain.name}.`
-        }, "warn");
-        await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Nginx HTTP fallback after SSL failure", () =>
-          publishDeploymentProxyNginx({
-            deploymentId: deployment.id,
-            fqdn: serverName ?? domain!.name,
-            upstreamPort: deployment.port,
-            rootPath: appPath,
-            framework: deployment.framework,
-            startCommand: deployment.startCommand,
-            publicDirectory: deployment.publicDirectory,
-            outputDirectory: deployment.outputDirectory,
-            fallbackRootPath: deploymentFallbackRootPath(domain),
-            forceHttps: false
-          })
+        const primaryDomain = tlsSync.domain;
+        domain = primaryDomain;
+        proxyHttpsReady = tlsSync.httpsReady;
+        await publishDeploymentNginxRoute(
+          deployment.id,
+          releaseId,
+          { ...deployment, rootPath: appPath },
+          primaryDomain,
+          proxyHttpsReady,
+          `Nginx proxy config for ${primaryDomain.name}`
         );
-      }
-    } else {
-      await writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", "SSL request skipped", {
-        reason: backendOnlyLaravel ? "Backend-only Laravel deployment has no public web process" : domain ? "Certificate already active" : "No linked domain"
-      });
-    }
-
-    if (domain && !backendOnlyLaravel) {
-      const includeWww = isWildcardHostname(domain.name) ? false : await wwwPointsToThisVps(domain);
-      const tlsSync = await syncDeploymentTlsWithCertificate({ ...domain, includeWww });
-      const activeDomain = { ...(tlsSync.domain ?? domain), includeWww };
-      const serverName = deploymentServerName(activeDomain);
-      domain = activeDomain;
-      const activeSslPaths = tlsSync.httpsReady ? await deploymentSslCertificatePathsWhenReady(activeDomain) : {};
-      await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Finalize deployment proxy vhost", () =>
-        publishDeploymentProxyNginx({
-          deploymentId: deployment.id,
-          fqdn: serverName ?? activeDomain.name,
-          upstreamPort: deployment.port,
-          rootPath: appPath,
-          framework: deployment.framework,
-          startCommand: deployment.startCommand,
-          publicDirectory: deployment.publicDirectory,
-          outputDirectory: deployment.outputDirectory,
-          fallbackRootPath: deploymentFallbackRootPath(activeDomain),
-          forceHttps: tlsSync.httpsReady,
-          ...activeSslPaths
-        })
-      );
-      const diagnose = await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Public access diagnose", () =>
-        sysagent.deploymentPublicAccessDiagnose({
-          serverName: serverName ?? activeDomain.name,
-          rootPath: appPath,
-          framework: deployment.framework
-        })
-      );
-      if (!tlsSync.httpsReady) {
-        envVars = deploymentRuntimeEnvWithPublicUrl(envVars, activeDomain, routeDomains, deployment.framework, false, deployment.port);
-        await repairDeploymentSslAccess(deployment.id, releaseId, { ...deployment, rootPath: appPath }, activeDomain).catch((error) =>
-          writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", "Automatic SSL repair skipped", {
-            warning: error instanceof Error ? error.message : String(error)
-          }, "warn")
-        );
-        await writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", "HTTPS not active yet", {
-          publicUrl: `http://${activeDomain.name}/`,
-          diagnose: JSON.parse(JSON.stringify(diagnose)) as Prisma.InputJsonValue
-        }, "warn");
+        const secondaryRouteDomains = routeDomains.filter((routeDomain) => routeDomain.name.toLowerCase() !== primaryDomain.name.toLowerCase());
+        if (secondaryRouteDomains.length > 0) {
+          await writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", "Deferred secondary domain proxy refresh until after release activation", {
+            primaryDomain: primaryDomain.name,
+            deferredDomains: secondaryRouteDomains.map((routeDomain) => routeDomain.name),
+            reason: "Existing secondary routes point at the same managed upstream port, so refreshing every vhost before process start delays latest-code activation."
+          }, "warn");
+        }
       } else {
-        envVars = deploymentRuntimeEnvWithPublicUrl(envVars, activeDomain, routeDomains, deployment.framework, true, deployment.port);
+        await writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", "Nginx proxy config skipped", {
+          reason: backendOnlyLaravel
+            ? "Backend-only Laravel deployment has no public web process; stale public route was retired."
+            : "No linked domain; deployment will remain reachable through its managed internal port."
+        });
+      }
+
+      if (domain && !backendOnlyLaravel && !proxyHttpsReady) {
+        const wildcard = isWildcardHostname(domain.name);
+        await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Prepare ACME webroot", async () => {
+          if (wildcard) {
+            return {
+              skipped: true,
+              reason: "Wildcard certificates use DNS-01 validation, not HTTP ACME webroot validation.",
+              domain: domain!.name
+            };
+          }
+          await ensureAcmeWebroot(domain);
+          return { domain: domain!.name };
+        });
+        const includeWww = wildcard ? false : await wwwPointsToThisVps(domain);
+        const serverName = deploymentServerName({ ...domain, includeWww });
+        const sslJob = await sslQueue.add("issue", deploymentSslQueuePayload(domain, "deployment", includeWww));
+        try {
+          await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "SSL certificate issue", async () => {
+            await waitForQueueJob(sslJob);
+            return { queued: true, jobId: sslJob.id, completed: true };
+          });
+          proxyHttpsReady = true;
+          const httpsSslPaths = await deploymentSslCertificatePathsWhenReady(domain);
+          const httpsNginx = await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Nginx HTTPS proxy config", () =>
+            publishDeploymentProxyNginx({
+              deploymentId: deployment.id,
+              fqdn: deploymentServerName({ ...domain!, includeWww }) ?? domain!.name,
+              upstreamPort: deployment.port,
+              rootPath: appPath,
+              framework: deployment.framework,
+              startCommand: deployment.startCommand,
+              publicDirectory: deployment.publicDirectory,
+              outputDirectory: deployment.outputDirectory,
+              fallbackRootPath: deploymentFallbackRootPath(domain),
+              forceHttps: true,
+              ...httpsSslPaths
+            })
+          );
+          assertLiveResult((httpsNginx as { write?: unknown }).write, "Nginx HTTPS proxy config write");
+          assertLiveResult((httpsNginx as { enable?: unknown }).enable, "Nginx HTTPS proxy config enable");
+          assertLiveResult((httpsNginx as { test?: unknown }).test, "Nginx HTTPS config test");
+          assertLiveResult((httpsNginx as { reload?: unknown }).reload, "Nginx HTTPS reload");
+          envVars = deploymentRuntimeEnvWithPublicUrl(envVars, domain, routeDomains, deployment.framework, true, deployment.port);
+          if (await deploymentRunsLaravel(deployment.framework, appPath)) {
+            envVars = await ensureLaravelAppKey(deployment.id, releaseId, appPath, deployment.port, envVars);
+          }
+        } catch (error) {
+          const sslDetail = error instanceof Error ? error.message : String(error);
+          domain = await disableDeploymentTlsInDatabase(domain, { clearForceSsl: false });
+          sslDeploymentWarning = `SSL is pending for ${domain.name}; deployment stayed live over HTTP. ${sslDetail}`;
+          await writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", "SSL certificate issue warning", {
+            warning: sslDetail,
+            hint: `Use http://${domain.name}/ until SSL succeeds. Check ALLOW_LIVE_SSL=true, certbot installed, and DNS A record for ${domain.name}.`
+          }, "warn");
+          await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Nginx HTTP fallback after SSL failure", () =>
+            publishDeploymentProxyNginx({
+              deploymentId: deployment.id,
+              fqdn: serverName ?? domain!.name,
+              upstreamPort: deployment.port,
+              rootPath: appPath,
+              framework: deployment.framework,
+              startCommand: deployment.startCommand,
+              publicDirectory: deployment.publicDirectory,
+              outputDirectory: deployment.outputDirectory,
+              fallbackRootPath: deploymentFallbackRootPath(domain),
+              forceHttps: false
+            })
+          );
+        }
+      } else {
+        await writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", "SSL request skipped", {
+          reason: backendOnlyLaravel ? "Backend-only Laravel deployment has no public web process" : domain ? "Certificate already active" : "No linked domain"
+        });
+      }
+
+      if (domain && !backendOnlyLaravel) {
+        const includeWww = isWildcardHostname(domain.name) ? false : await wwwPointsToThisVps(domain);
+        const tlsSync = await syncDeploymentTlsWithCertificate({ ...domain, includeWww });
+        const activeDomain = { ...(tlsSync.domain ?? domain), includeWww };
+        const serverName = deploymentServerName(activeDomain);
+        domain = activeDomain;
+        const activeSslPaths = tlsSync.httpsReady ? await deploymentSslCertificatePathsWhenReady(activeDomain) : {};
+        await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Finalize deployment proxy vhost", () =>
+          publishDeploymentProxyNginx({
+            deploymentId: deployment.id,
+            fqdn: serverName ?? activeDomain.name,
+            upstreamPort: deployment.port,
+            rootPath: appPath,
+            framework: deployment.framework,
+            startCommand: deployment.startCommand,
+            publicDirectory: deployment.publicDirectory,
+            outputDirectory: deployment.outputDirectory,
+            fallbackRootPath: deploymentFallbackRootPath(activeDomain),
+            forceHttps: tlsSync.httpsReady,
+            ...activeSslPaths
+          })
+        );
+        const diagnose = await runStep(deployment.id, releaseId, "CONFIGURING_PROXY", "Public access diagnose", () =>
+          sysagent.deploymentPublicAccessDiagnose({
+            serverName: serverName ?? activeDomain.name,
+            rootPath: appPath,
+            framework: deployment.framework
+          })
+        );
+        if (!tlsSync.httpsReady) {
+          envVars = deploymentRuntimeEnvWithPublicUrl(envVars, activeDomain, routeDomains, deployment.framework, false, deployment.port);
+          await repairDeploymentSslAccess(deployment.id, releaseId, { ...deployment, rootPath: appPath }, activeDomain).catch((error) =>
+            writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", "Automatic SSL repair skipped", {
+              warning: error instanceof Error ? error.message : String(error)
+            }, "warn")
+          );
+          await writeLog(deployment.id, releaseId, "CONFIGURING_PROXY", "HTTPS not active yet", {
+            publicUrl: `http://${activeDomain.name}/`,
+            diagnose: JSON.parse(JSON.stringify(diagnose)) as Prisma.InputJsonValue
+          }, "warn");
+        } else {
+          envVars = deploymentRuntimeEnvWithPublicUrl(envVars, activeDomain, routeDomains, deployment.framework, true, deployment.port);
+        }
+      }
+
+    });
+    if (!domainConfiguration.ok) {
+      sslDeploymentWarning = domainConfiguration.warning;
+      domain = null;
+      if (!backendOnlyLaravel) {
+        for (const candidate of routeDomains.filter((row) => row.name !== configuredDomainName)) {
+          const fallback = await runDeploymentDomainTask(deployment.id, releaseId, candidate.name, "fallback domain configuration", async () => {
+            await ensureParentDomainDeploymentProxy(deployment.id, candidate);
+            const httpsReady = await deploymentHttpsReady(candidate);
+            if (deploymentWantsSsl(candidate) && !httpsReady) throw new Error("HTTPS certificate is not ready; skipped domain without changing its existing route.");
+            await publishDeploymentNginxRoute(deployment.id, releaseId, { ...deployment, rootPath: appPath }, candidate, httpsReady, `Nginx proxy config for ${candidate.name}`);
+          });
+          if (fallback.ok) {
+            domain = candidate;
+            break;
+          }
+        }
       }
     }
 
@@ -5216,6 +5364,43 @@ async function processDeploy(action: string, deploymentId: string, releaseId: st
       await gracefulLaravelWorkerReload(deployment, releaseId, appPath, envVars);
     }
     await assertNextProductionBuildReady(deployment.id, releaseId, deployment.framework, appPath);
+
+    await assertReleaseNotCancelled(releaseId);
+    delete (envVars as Record<string, string>).PANEL_DEPLOY_RELEASE_ID;
+    runtimeSwitchStarted = true;
+    // Gracefully stop any existing process on this port before starting the new one.
+    // This prevents EADDRINUSE when PM2 "delete + start" races with an orphan process
+    // that was managed outside the current PM2 home (e.g. a previous release's orphan).
+    try {
+      const portConflict = await livePortConflict(deployment.port, deployment);
+      if (portConflict) {
+        await writeLog(deployment.id, releaseId, "STARTING", "Stopping existing process on port before start", {
+          port: deployment.port,
+          reason: portConflict
+        }, "warn");
+        await runStep(deployment.id, releaseId, "STARTING", "Pre-start process stop", () =>
+          sysagent.deploymentProcess({
+            deploymentId: deployment.id,
+            name: deployment.slug,
+            rootPath: appPath,
+            action: "stop",
+            processManager,
+            startCommand: renderStartCommand(deployment),
+            port: deployment.port,
+            env: envVars,
+            logDir: deploymentLogDir(deployment.slug),
+            framework: deployment.framework
+          })
+        );
+        // Give the OS time to release the port after the process exits
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+    } catch (stopError) {
+      await writeLog(deployment.id, releaseId, "STARTING", "Pre-start process stop skipped", {
+        error: stopError instanceof Error ? stopError.message : String(stopError)
+      }, "warn");
+    }
+
     const startResult = await runLiveDeploymentProcess(
       deployment.id,
       releaseId,
@@ -5251,7 +5436,9 @@ async function processDeploy(action: string, deploymentId: string, releaseId: st
 
     if (!backendOnlyLaravel && routeDomains.length > 0) {
       const hostSyncDomains = domain ? [domain] : routeDomains.slice(0, 1);
-      const hostSync = await refreshDeploymentDomainHostState(deployment.id, releaseId, hostSyncDomains);
+      const hostSyncResult = await runDeploymentDomainTask(deployment.id, releaseId, domain?.name ?? deployment.slug, "domain SSL state sync", () => refreshDeploymentDomainHostState(deployment.id, releaseId, hostSyncDomains));
+      const hostSync = hostSyncResult.ok ? hostSyncResult.value : null;
+      if (!hostSyncResult.ok) sslDeploymentWarning = hostSyncResult.warning;
       if (hostSync?.stale.length || hostSync?.errors.length) {
         sslDeploymentWarning = sslDeploymentWarning ?? "One or more deployment domains need SSL/DNS repair; HTTP routes stayed active and repair was queued where DNS is ready.";
       }
@@ -5290,16 +5477,13 @@ async function processDeploy(action: string, deploymentId: string, releaseId: st
 
     const publicRouteWarning = await optionalPublicRouteWarning(deployment.id, releaseId, "Public website check", { ...deployment, domain }, appPath, envVars, processManager, routeDomains);
     if (publicRouteWarning) {
-      if (/\bHTTP 5\d\d\b/i.test(publicRouteWarning)) {
-        throw new Error(`Public website check failed; rejecting release before activation: ${publicRouteWarning}`);
-      }
       await writeLog(deployment.id, releaseId, "HEALTH_CHECK", "Public website check warning; keeping latest release active", {
         warning: publicRouteWarning,
         appPath,
         artifactRootPath
       }, "warn");
     }
-    deployment = await activateDeploymentArtifact(deployment, releaseId, artifactRootPath);
+    deployment = await activateDeploymentArtifact(deployment, releaseId, artifactRootPath, action === "rollback" ? "ROLLED_BACK" : "SUCCEEDED");
     const completedRelease = releaseId
       ? await prisma.deploymentRelease.findUnique({ where: { id: releaseId }, select: { commitSha: true } })
       : null;
@@ -5331,6 +5515,16 @@ async function processDeploy(action: string, deploymentId: string, releaseId: st
       }, "warn");
       return { dryRun: false, completed: false, cancelled: true, status: "STOPPED", healthStatus: "DOWN" };
     }
+    const cancelledRelease = releaseId ? await prisma.deploymentRelease.findUnique({ where: { id: releaseId }, select: { status: true } }) : null;
+    if (cancelledRelease?.status === "CANCELLED" && !runtimeSwitchStarted) {
+      if (action !== "rollback") await removeReleaseArtifactPath(artifactRootPath, deployment.rootPath).catch(() => false);
+      await prisma.deployment.update({ where: { id: deployment.id }, data: {
+        status: initialDeploymentStatus === "RUNNING" || initialHealthStatus === "HEALTHY" ? "RUNNING" : "FAILED",
+        healthStatus: initialHealthStatus
+      } });
+      await writeLog(deployment.id, releaseId, "STARTING", "Release cancelled; existing runtime left untouched", {}, "warn");
+      return { cancelled: true, completed: false, preservedActiveRelease: true };
+    }
     await markRelease(releaseId, "FAILED", startedAt);
     const removedFailedArtifact = action === "rollback"
       ? false
@@ -5344,6 +5538,25 @@ async function processDeploy(action: string, deploymentId: string, releaseId: st
       await writeLog(deployment.id, releaseId, "FAILED", "Removed failed isolated release artifact folder", {
         artifactRootPath
       }, "warn");
+    }
+    // Source/build failures in isolated artifacts never touched the active process.
+    // Check it before attempting any rollback, including jobs initially QUEUED.
+    if (!runtimeSwitchStarted && artifactRootPath && deploymentUsesAtomicArtifact(deployment)) {
+      const activePath = deploymentArtifactRootPath(deployment);
+      const health = await sysagent.deploymentHealth({
+        deploymentId: deployment.id, port: deployment.port,
+        healthUrl: localRuntimeHealthUrl(deployment.healthUrl, deployment.port),
+        processName: deployment.slug,
+        processManager: deployment.processManager ?? defaultProcessManagerByFramework[deployment.framework],
+        rootPath: deploymentAppPath(activePath, deployment.rootDirectory),
+        framework: deployment.framework, logDir: deploymentLogDir(deployment.slug), strictHealth: false
+      }).catch(() => null);
+      if (health && !liveResultFailureMessage(health, "Existing release health")) {
+        const retainedHealthStatus = initialHealthStatus === "HEALTHY" ? "HEALTHY" : "DEGRADED";
+        await prisma.deployment.update({ where: { id: deployment.id }, data: { status: "RUNNING", healthStatus: retainedHealthStatus, lastHealthCheckAt: new Date() } });
+        await writeLog(deployment.id, releaseId, "FAILED", "Deployment failed before runtime switch; healthy active release retained without restart", { error: message, activePath }, "warn");
+        return { completed: false, preservedActiveRelease: true, failedReleaseId: releaseId, status: "RUNNING", healthStatus: retainedHealthStatus, error: message };
+      }
     }
     if (action !== "rollback") {
       const previousReleases = await prisma.deploymentRelease.findMany({

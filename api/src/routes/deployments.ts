@@ -707,23 +707,23 @@ async function deployJobsForRelease(releaseId: string, states: string[]) {
 
 async function closeDeploymentRelease(deploymentId: string, releaseId: string, status: "CANCELLED" | "FAILED") {
   const release = await prisma.deploymentRelease.findFirstOrThrow({ where: { id: releaseId, deploymentId } });
+  const finishedAt = new Date();
+  const transition = await prisma.deploymentRelease.updateMany({
+    where: { id: release.id, status: { in: ["QUEUED", "RUNNING"] } },
+    data: { status, finishedAt, durationMs: Math.max(0, finishedAt.getTime() - (release.startedAt ?? release.createdAt).getTime()) }
+  });
+  if (!transition.count && release.status !== "CANCELLED") {
+    throw Object.assign(new Error("Only queued or running releases can be cancelled"), { statusCode: 409 });
+  }
+  // Persist cancellation first: a concurrent worker cannot activate this release.
+  const signal = await sysagent.deploymentCancelRelease({ releaseId }).catch(() => ({ signalPending: true }));
   const removableJobs = await deployJobsForRelease(releaseId, ["wait", "delayed", "prioritized", "paused", "waiting-children"]);
   const removedJobIds: string[] = [];
   for (const job of removableJobs) {
-    await job.remove();
-    removedJobIds.push(String(job.id));
+    try { await job.remove(); removedJobIds.push(String(job.id)); } catch { /* Worker may have claimed it; DB guard stops it. */ }
   }
   const activeJobs = await deployJobsForRelease(releaseId, ["active"]);
-  const finishedAt = new Date();
-  const startedAt = release.startedAt ?? release.createdAt;
-  const closed = await prisma.deploymentRelease.update({
-    where: { id: release.id },
-    data: {
-      status,
-      finishedAt,
-      durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime())
-    }
-  });
+  const closed = await prisma.deploymentRelease.findUniqueOrThrow({ where: { id: release.id } });
   await addLog(deploymentId, status === "CANCELLED" ? "QUEUED" : "ROLLBACK", `Release ${status.toLowerCase()}`, release.id, {
     removedJobIds,
     activeJobIds: activeJobs.map((job) => String(job.id))
@@ -733,7 +733,7 @@ async function closeDeploymentRelease(deploymentId: string, releaseId: string, s
     where: { deploymentId, status: { in: ["QUEUED", "RUNNING"] }, id: { not: release.id } },
     orderBy: { createdAt: "desc" }
   });
-  if (!openRelease) {
+  if (!openRelease && activeJobs.length === 0) {
     const previous = await prisma.deploymentRelease.findFirst({
       where: { deploymentId, status: { in: ["SUCCEEDED", "ROLLED_BACK"] } },
       orderBy: { createdAt: "desc" }
@@ -741,12 +741,12 @@ async function closeDeploymentRelease(deploymentId: string, releaseId: string, s
     await prisma.deployment.update({
       where: { id: deploymentId },
       data: previous
-        ? { status: "RUNNING", healthStatus: "UNKNOWN", lastHealthCheckAt: new Date() }
+        ? { status: "RUNNING" }
         : { status: "FAILED", healthStatus: "DOWN", lastHealthCheckAt: new Date() }
     });
   }
 
-  return { release: closed, removedJobIds, activeJobIds: activeJobs.map((job) => String(job.id)) };
+  return { release: closed, signal, removedJobIds, activeJobIds: activeJobs.map((job) => String(job.id)) };
 }
 
 function githubTokenSecretRef() {

@@ -228,6 +228,8 @@ export const sysagent = {
   processes: () => request("/processes"),
   repairBind: () =>
     request("/dns/bind/repair", { method: "POST" }),
+  deploymentCancelRelease: (body: { releaseId: string }) =>
+    request("/deployments/cancel-release", { method: "POST", body: JSON.stringify(body) }),
   deploymentGitSync: (body: unknown) =>
     request("/deployments/git-sync", { method: "POST", body: JSON.stringify(body) }),
   deploymentResourceSnapshot: (body: unknown) =>

@@ -18,6 +18,7 @@ out/
 !.env.example
 .local-superadmin-credentials.txt
 .local-db-secrets.json
+.tmp-ssh/
 
 # Local runtime data
 .local-www/
