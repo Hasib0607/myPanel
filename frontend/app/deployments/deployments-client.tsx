@@ -313,6 +313,7 @@ export function DeploymentsClient({
   const [sourceFilter, setSourceFilter] = useState("");
   const [activeTab, setActiveTab] = useState<"overview" | "domains" | "history" | "env" | "files" | "settings">("overview");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [showMobileProjectList, setShowMobileProjectList] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [repoPickerOpen, setRepoPickerOpen] = useState(false);
   const [editingOpen, setEditingOpen] = useState(false);
@@ -784,7 +785,7 @@ export function DeploymentsClient({
       </div>
 
       <div className="flex min-h-0 flex-1 gap-4 sm:gap-6 p-3 sm:p-4 lg:p-6">
-        <aside className={`w-full lg:w-[360px] xl:w-[420px] min-h-0 flex-col rounded-md border border-panel-line bg-white ${selected ? "hidden lg:flex" : "flex"}`}>
+        <aside className={`w-full lg:w-[360px] xl:w-[420px] min-h-0 flex-col rounded-md border border-panel-line bg-white ${selected && !showMobileProjectList ? "hidden lg:flex" : "flex"}`}>
           <div className="border-b border-panel-line p-4">
             {notice ? <ResultNotice message={notice} ok={okNotice(notice)} /> : null}
             <form className="relative mt-3" onSubmit={submitSearch}>
@@ -804,18 +805,18 @@ export function DeploymentsClient({
           </div>
 
           <div className="min-h-0 flex-1 overflow-auto p-3">
-            {(deployments.data?.items ?? []).map((deployment) => <ProjectCard active={selected?.id === deployment.id} deployment={deployment} key={deployment.id} onSelect={() => { setSelectedId(deployment.id); setActiveTab("overview"); }} />)}
+            {(deployments.data?.items ?? []).map((deployment) => <ProjectCard active={selected?.id === deployment.id} deployment={deployment} key={deployment.id} onSelect={() => { setSelectedId(deployment.id); setShowMobileProjectList(false); setActiveTab("overview"); }} />)}
             {(deployments.data?.items ?? []).length === 0 ? <div className="p-8 text-center text-sm text-panel-muted">No projects yet.</div> : null}
           </div>
         </aside>
 
-        <main className={`min-w-0 flex-1 overflow-hidden rounded-md border border-panel-line bg-white ${selected ? "flex flex-col" : "hidden lg:flex"}`}>
+        <main className={`min-w-0 flex-1 flex-col overflow-hidden rounded-md border border-panel-line bg-white ${selected && !showMobileProjectList ? "flex" : "hidden lg:flex"}`}>
           {selected ? (
             <div className="flex h-full flex-col">
               <div className="border-b border-panel-line p-4 sm:p-5">
                 <button
                   className="mb-3 inline-flex items-center gap-1.5 text-xs font-semibold text-panel-accent hover:underline lg:hidden"
-                  onClick={() => setSelectedId(null)}
+                  onClick={() => setShowMobileProjectList(true)}
                   type="button"
                 >
                   ← Back to projects list
